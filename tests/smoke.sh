@@ -66,21 +66,24 @@ grep -Fq 'Host header is not allowed' "$work/body"
 test "$(initialize -H 'Host: mcp.example.invalid')" = 200
 decode "$work/body" | jq -e '.result.capabilities.tools != null'
 test "$(initialize)" = 200
-decode "$work/body" | jq -e '.result.capabilities.tools != null'
+decode "$work/body" | jq -e '.result.protocolVersion == "2024-11-05" and .result.capabilities.tools != null'
 session=$(awk 'tolower($1)=="mcp-session-id:" {gsub(/\r/,"",$2);print $2}' "$work/headers")
 test -n "$session"
-rpc() {
+post_rpc() {
   curl -sS --max-time 30 -o "$work/body" \
     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-    -H "Mcp-Session-Id: $session" -H 'MCP-Protocol-Version: 2024-11-05' \
-    -d "$1" "$url/mcp"
+    -d "$1" "${@:2}" "$url/mcp"
   decode "$work/body"
+}
+rpc() {
+  post_rpc "$1" -H "Mcp-Session-Id: $session" -H 'MCP-Protocol-Version: 2024-11-05'
 }
 rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
 rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -e '
-  [.result.tools[].name] | length == 13 and
+  (.result | has("resultType") | not) and
+  ([.result.tools[].name] | length == 13 and
   (index("search_code") != null) and (index("delete_project") == null) and
-  (index("index_repository") == null) and (index("manage_adr") == null)'
+  (index("index_repository") == null) and (index("manage_adr") == null))'
 # Catalog cleanup runs before serving; approved graphs can rebuild afterwards.
 for i in $(seq 1 120); do
   if rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{"format":"json"}}}' | jq -e '
@@ -89,8 +92,9 @@ for i in $(seq 1 120); do
   sleep 2
 done
 rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{"format":"json"}}}' | jq -e '
-  (.result.structuredContent // (.result.content[0].text | fromjson)) |
-  [.projects[].name] == ["example"]'
+  (.result | has("resultType") | not) and
+  ((.result.structuredContent // (.result.content[0].text | fromjson)) |
+  [.projects[].name] == ["example"])'
 rpc '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"index_status","arguments":{"project":"example","format":"json"}}}' | jq -e '
   (.result.structuredContent // (.result.content[0].text | fromjson)) |
   .cross_repo.status == "never_run"'
@@ -100,4 +104,33 @@ for name in delete_project index_repository manage_adr; do
   rpc "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{\"project\":\"example\"}}}" | jq -e '.error != null or .result.isError == true'
 done
 rpc '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_code","arguments":{"project":"removed","pattern":"hello"}}}' | jq -e '.error != null or .result.isError == true'
-echo "MCP smoke passed: approved project searchable; stale project and mutation tools denied."
+
+rpc_2026() {
+  local method=$1 params=$2 request
+  shift 2
+  request=$(jq -nc --arg method "$method" --argjson params "$params" '
+    {jsonrpc:"2.0", id:8, method:$method, params:($params + {_meta:{
+      "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities":{},
+      "io.modelcontextprotocol/clientInfo":{name:"smoke", version:"1"}
+    }})}')
+  post_rpc "$request" -H 'MCP-Protocol-Version: 2026-07-28' -H "Mcp-Method: $method" "$@"
+}
+rpc_2026 server/discover '{}' | jq -e '
+  (.result.supportedVersions | index("2026-07-28") != null) and .result.capabilities.tools != null'
+tools_2026=$(rpc_2026 tools/list '{}')
+projects_2026=$(rpc_2026 tools/call '{"name":"list_projects","arguments":{"format":"json"}}' \
+  -H 'Mcp-Name: list_projects')
+jq -e '[.result.tools[].name] | sort == [
+  "check_index_coverage", "compare_graphs", "detect_changes", "get_architecture",
+  "get_code_snippet", "get_file_outline", "get_graph_schema", "index_status",
+  "list_projects", "query_graph", "search_code", "search_graph", "trace_path"
+]' <<<"$tools_2026"
+jq -e '
+  (.result.isError != true) and
+  ((.result.structuredContent // (.result.content[0].text | fromjson)) |
+  [.projects[].name] == ["example"])' <<<"$projects_2026"
+printf '%s\n' "$tools_2026" "$projects_2026" | jq -es '
+  map(.result.resultType) |
+  . == ["complete","complete"] or error("Expected complete for tools/list and list_projects, got \(.)")'
+echo "MCP smoke passed for 2024-11-05 and 2026-07-28."
