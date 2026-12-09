@@ -1,7 +1,7 @@
 use super::*;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerConfig, ProtocolVersion, Implementation},
+        ServerCapabilities, ServerConfig, ProtocolVersion, Implementation, ResultType},
     service::RequestContext,
     transport::{child_process::TokioChildProcess, streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -48,6 +48,7 @@ impl ServerHandler for Gateway {
         let mut result = self.peer.list_tools(request).await
             .map_err(|_| ErrorData::internal_error("upstream tool discovery failed", None))?;
         result.tools.retain(|tool| TOOLS.contains(&tool.name.as_ref()));
+        result.result_type.get_or_insert(ResultType::COMPLETE);
         Ok(result)
     }
 
@@ -55,8 +56,9 @@ impl ServerHandler for Gateway {
         if !permitted(&request.name, request.arguments.as_ref(), &self.projects) {
             return Err(ErrorData::invalid_params("tool or project is not allowed", None));
         }
-        let result = self.peer.call_tool(request).await
+        let mut result = self.peer.call_tool(request).await
             .map_err(|_| ErrorData::internal_error("upstream tool call failed", None))?;
+        result.result_type.get_or_insert(ResultType::COMPLETE);
         Ok(CallToolResponse::Complete(result))
     }
 }
